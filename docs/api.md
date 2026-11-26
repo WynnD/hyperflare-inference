@@ -320,6 +320,15 @@ On Linux the text also carries `process_cpu_seconds_total`,
 `process_start_time_seconds`, `process_open_fds`, and `process_max_fds` for the
 serving process. Other platforms omit them.
 
+`flare_request_kv_pages` counts the distinct KV pages that active requests
+reference: their private pages plus the tail pages of the prefix checkpoints they
+pin, each page counted once even when several requests reference it.
+`flare_reserved_kv_pages` counts pages reserved for active requests' future
+growth that are neither free, cached, nor written yet. Both are gauges read from
+scheduler state on each scrape. Dividing `flare_request_kv_pages` by
+`flare_total_kv_pages` gives the KV share held by live requests; idle cached
+prefixes and snapshot backing pages are outside that share.
+
 The route returns one JSON object instead when the query contains `format=json`,
 or when the `Accept` header gives `application/json` a higher quality than
 `text/plain`; at equal quality the earlier media range wins. `format=prometheus`
