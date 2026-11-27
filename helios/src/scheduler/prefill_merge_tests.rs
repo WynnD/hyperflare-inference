@@ -700,3 +700,73 @@ fn prefill_merge_attribution_on_the_ds41_agent_replay() {
         }
     }
 }
+
+/// DS41 agent turns with tools: a cold system prompt, then ~1K-token tool results.
+const TOOL_TURNS: Shape = Shape { system: 8000, user: (900, 1300), output: (60, 200), max_prompt: usize::MAX };
+
+/// Admits `c`'s next tool turn under the served flags (thinking, tools), runs it to its end with
+/// `timed_step` (idling `prefill_idle_ns` after each prefill round: a slow chunk or other work
+/// the trace leaves out) and returns its resident tokens at admission and its prompt length.
+fn tool_turn(s: &mut RequestScheduler, c: &mut Conversation, floor_ns: u64, prefill_idle_ns: u64) -> (u64, u64) {
+    let (prompt, boundaries, output) = c.user_turn(0, TOOL_TURNS, true);
+    let h = s.admit(RequestSpec { prompt: prompt.clone(), message_boundaries: boundaries.clone(), conditioning: vec![],
+        max_new_tokens: output, grammar_constrained: false, host_stops: false, prompt_logprobs: false,
+        growable_output: false, tools: true, reasoning_prompt: true }).unwrap();
+    let resident = s.request(h).unwrap().reused_prompt_tokens();
+    while s.request(h).is_ok() {
+        if timed_step(s, 3, floor_ns).kind.is_prefill() {
+            s.advance_to(s.now_ns + prefill_idle_ns).unwrap();
+        }
+    }
+    let tokens = prompt.len() as u64;
+    c.answered(prompt, boundaries, output, true, true);
+    (resident, tokens)
+}
+
+/// The tail merge absorbs a tool turn's last message (its anchor), so the turn's prompt-end
+/// and terminal captures are its only checkpoints, and both are priced with the snapshot copy
+/// cost. A turn whose captures come more than `estimate_ttl_ns` after the last snapshot launch
+/// (an idle gap, or its own long prefill) must still leave one: otherwise no later turn launches
+/// a snapshot again and every turn resumes from the last checkpoint taken before the gap.
+#[test]
+fn tool_turns_resume_from_the_previous_turn_after_the_snapshot_cost_ages() {
+    let mut s = configured(512, PrefillTailMerge::On);
+    let ttl = s.policy.estimate_ttl_ns;
+    let mut c = Conversation::new(0, TOOL_TURNS);
+    let (_, first) = tool_turn(&mut s, &mut c, 0, 0);
+    let (resident, second) = tool_turn(&mut s, &mut c, 0, 0);
+    assert!(resident >= first, "{resident} < {first}");
+    s.advance_to(s.now_ns + ttl + 1000 * MS).unwrap();
+    let (resident, third) = tool_turn(&mut s, &mut c, 0, 0);
+    assert!(resident >= second, "{resident} < {second}");
+    let (resident, fourth) = tool_turn(&mut s, &mut c, 0, 0);
+    assert!(resident >= third, "idle gap: {resident} < {third}");
+    let (resident, _) = tool_turn(&mut s, &mut c, 0, 0);
+    assert!(resident >= fourth, "after the idle gap: {resident} < {fourth}");
+    // A cold conversation whose prefill alone outlasts the estimates (five chunks, 8 s apart).
+    let mut cold = Conversation::new(1, Shape { system: 20_000, ..TOOL_TURNS });
+    let (resident, first) = tool_turn(&mut s, &mut cold, 0, 8000 * MS);
+    assert_eq!(resident, 0);
+    let (resident, _) = tool_turn(&mut s, &mut cold, 0, 0);
+    assert!(resident >= first, "long prefill: {resident} < {first}");
+}
+
+/// A fresh engine has no snapshot copy cost until a snapshot launches. With the tail merge
+/// absorbing every tool turn's anchor, the first tool turn must still capture a checkpoint (its
+/// anchor, whose copy measures the cost), or tool-only traffic never captures one.
+#[test]
+fn the_first_tool_turn_of_a_fresh_engine_measures_the_snapshot_cost() {
+    let mut s = tp3_engine(8, |kind, batch, tokens| {
+        if kind == GraphKind::Snapshot { 0 } else { ds41_agent_cost(kind, batch, tokens) }
+    });
+    s.configure_policy(PolicyConfig { prefill_merge_min_rows: 512, prefill_tail_merge: PrefillTailMerge::On,
+        ..PolicyConfig::interactive() }).unwrap();
+    assert_eq!(s.costs.duration(GraphKind::Snapshot, 1, 1), Some(0));
+    let mut c = Conversation::new(0, TOOL_TURNS);
+    let (_, first) = tool_turn(&mut s, &mut c, MS, 0);
+    assert!(s.costs.duration(GraphKind::Snapshot, 1, 1).is_some_and(|nanos| nanos != 0));
+    let (resident, second) = tool_turn(&mut s, &mut c, MS, 0);
+    assert!(resident >= first, "{resident} < {first}");
+    let (resident, _) = tool_turn(&mut s, &mut c, MS, 0);
+    assert!(resident >= second, "{resident} < {second}");
+}

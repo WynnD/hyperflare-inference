@@ -4345,17 +4345,24 @@ fn tp3_engine(active: usize, cost: fn(GraphKind, u64, u64) -> u64) -> RequestSch
 
 /// `step` whose speculative records offer no more drafts than a short lane's tokens allow.
 fn ds41_step(s: &mut RequestScheduler, accepted: usize) -> ScheduledPlan {
+    timed_step(s, accepted, 0)
+}
+
+/// `ds41_step` reporting at least `floor_ns` of GPU time, so a graph the engine left unmeasured
+/// is measured by its first launch, as on the server.
+fn timed_step(s: &mut RequestScheduler, accepted: usize, floor_ns: u64) -> ScheduledPlan {
     let plan = s.plan().expect("runnable trace must make progress");
     let fence = Fence(s.submitted.0 + 1);
     s.commit(&plan, fence).unwrap();
-    s.advance_to(s.now_ns + plan.estimated_duration_ns()).unwrap();
+    let nanos = plan.estimated_duration_ns().max(floor_ns);
+    s.advance_to(s.now_ns + nanos).unwrap();
     let mut records = completion_records(s, &plan, fence, accepted);
     for lane in &plan.lanes {
         if let Some(vector) = records[lane.request.slot as usize].vector.as_mut() {
             vector.offered_drafts = vector.offered_drafts.min(lane.tokens as i64 - 1);
         }
     }
-    for token in s.complete(fence, &records, gpu_time(plan.estimated_duration_ns())).unwrap() {
+    for token in s.complete(fence, &records, gpu_time(nanos)).unwrap() {
         s.published_output(token.request, fence).unwrap();
     }
     let finished: Vec<_> = s.slots.iter().filter_map(|slot| slot.request.as_ref())
