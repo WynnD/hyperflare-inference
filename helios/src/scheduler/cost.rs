@@ -226,6 +226,9 @@ impl ActionCosts {
             .map(|estimate| estimate.nanos)
     }
 
+    /// The retained duration (zero when unmeasured) of a 1-row shape whose estimate is not fresh
+    /// and that no probe attempted within the estimate lifetime: such a shape may run once to
+    /// measure itself.
     pub fn probe_duration(&self, kind: GraphKind, tokens: usize) -> Option<u64> {
         let key = Key { drafts: 0, kind, batch: 1, tokens, prefill: 0, packed: 0 };
         self.entry(key).filter(|estimate| !estimate.fresh(self.now_ns, self.ttl_ns)
@@ -234,6 +237,8 @@ impl ActionCosts {
             .map(|estimate| estimate.nanos)
     }
 
+    /// Records a probe of a 1-row shape; `probe_duration` refuses another within the estimate
+    /// lifetime.
     pub fn record_probe(&mut self, kind: GraphKind, tokens: usize) {
         let key = Key { drafts: 0, kind, batch: 1, tokens, prefill: 0, packed: 0 };
         if let Some(&index) = self.index.get(&key) {

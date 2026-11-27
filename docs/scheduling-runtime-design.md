@@ -456,11 +456,20 @@ messages are considered in reverse order, followed by a distinct prompt end.
 Additional prefill splits and snapshot copies must fit a request-local allowance
 of `scheduler_checkpoint_extra_work_fraction` times estimated uncached prefill
 work, defaulting to 0.05. Prefill predictions use measured costs, including stale
-estimates retained for dispatch ranking. Unknown prefill costs and unknown or
-stale snapshot-copy costs disable extras while preserving anchor eligibility.
-Productive completed decode earns the same fraction of measured time for a
-distinct terminal capture. There is no fixed capture count or
-concurrency-based snapshot share.
+estimates retained for dispatch ranking. Pricing skips unmeasured capacities
+that consume no additional tokens over a smaller capacity, and unmeasured
+capacities other than the chunk's pricing capacity: the smallest catalog
+capacity covering the tokens remaining before the chunk's limit, falling back
+to the largest catalog capacity when none does. An unmeasured pricing capacity
+that consumes additional tokens leaves the prefill cost unknown. Unknown prefill
+costs and unknown or stale snapshot-copy costs disable extras while preserving
+anchor eligibility. Because only a snapshot copy measures the snapshot-copy
+cost, and a refresh probe needs a planned snapshot round, a terminal capture
+probes an unknown or stale snapshot-copy cost at most once per estimate
+lifetime when the extra-work fraction is positive; the capture it admits
+measures the cost for later selections. Productive completed decode earns the
+same fraction of measured time for a distinct terminal capture. There is no
+fixed capture count or concurrency-based snapshot share.
 
 An extra prefill cut is selected only with an obtainable snapshot destination.
 If its cost expires after dispatch, its copy can be skipped after the split has
