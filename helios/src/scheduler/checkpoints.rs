@@ -693,7 +693,13 @@ impl RequestScheduler {
         let (mut accounting, _, _) = self.checkpoint_selection(request);
         accounting.cuts.clear();
         accounting.reserved_ns = 0;
-        let Some(cost) = self.costs.fresh_duration(GraphKind::Snapshot, 1) else {
+        let fresh = self.costs.fresh_duration(GraphKind::Snapshot, 1);
+        let probe = fresh.is_none();
+        let Some(cost) = fresh.or_else(|| {
+            (self.policy.checkpoint_extra_work_fraction > 0.0)
+                .then(|| self.costs.probe_duration(GraphKind::Snapshot, 1))
+                .flatten()
+        }) else {
             self.stats.checkpoint_skip_unknown_cost += 1;
             return Ok(None);
         };
@@ -722,6 +728,9 @@ impl RequestScheduler {
         };
         let snapshot = rows.and_then(|rows| rows.first().copied());
         if snapshot.is_some() {
+            if probe {
+                self.costs.record_probe(GraphKind::Snapshot, 1);
+            }
             accounting.reserved_ns = cost;
             let request = self.request_mut(handle)?;
             request.checkpoint_copy_ns = cost;
