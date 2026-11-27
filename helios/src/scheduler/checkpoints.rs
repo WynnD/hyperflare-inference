@@ -238,7 +238,17 @@ impl RequestScheduler {
                     continue;
                 }
             }
+            // An unmeasured capacity leaves the price unknown only when it is the chunk's pricing
+            // capacity (the smallest covering the tokens before `limit`, else the largest) and
+            // adds work over the smaller ones; any other is skipped, so a catalog whose unused
+            // capacities were never dispatched still prices with the measured ones.
+            let pricing = catalog
+                .iter()
+                .map(|&(capacity, _)| capacity)
+                .find(|&capacity| capacity >= limit - start)
+                .or_else(|| catalog.last().map(|&(capacity, _)| capacity));
             let mut best: Option<(usize, u64)> = None;
+            let mut max_work = 0usize;
             for &(capacity, nanos) in catalog {
                 let mut through = start.saturating_add(capacity).min(limit);
                 if let Some(span) = request
@@ -252,7 +262,14 @@ impl RequestScheduler {
                 if work == 0 {
                     continue;
                 }
-                let nanos = nanos?;
+                let adds_work = work > max_work;
+                max_work = max_work.max(work);
+                let Some(nanos) = nanos else {
+                    if !adds_work || Some(capacity) != pricing {
+                        continue;
+                    }
+                    return None;
+                };
                 if cheaper(work, nanos, best) {
                     best = Some((work, nanos));
                 }
@@ -797,7 +814,8 @@ mod tests {
         measure(scheduler, GraphKind::Snapshot, 1, 1);
     }
 
-    /// The interval walk as it was before catalog costs were resolved once per selection.
+    /// Reference walk that looks each step's cost up directly instead of from the
+    /// once-per-selection catalog, used to check that both price a request identically.
     fn reference_interval_prefill_ns(
         scheduler: &RequestScheduler,
         request: &LiveRequest,
@@ -820,7 +838,13 @@ mod tests {
                 .min()
                 .unwrap_or(end)
                 .min(end);
+            let pricing = catalog
+                .iter()
+                .copied()
+                .find(|&capacity| capacity >= limit - start)
+                .or_else(|| catalog.last().copied());
             let mut best: Option<(usize, u64)> = None;
+            let mut max_work = 0usize;
             for &capacity in catalog {
                 let mut through = start.saturating_add(capacity).min(limit);
                 if let Some(span) = request
@@ -834,10 +858,18 @@ mod tests {
                 if work == 0 {
                     continue;
                 }
-                let nanos = scheduler
+                let adds_work = work > max_work;
+                max_work = max_work.max(work);
+                let Some(nanos) = scheduler
                     .costs
                     .duration(request.prefill_kind(), 1, capacity)
-                    .filter(|&nanos| nanos != 0)?;
+                    .filter(|&nanos| nanos != 0)
+                else {
+                    if !adds_work || Some(capacity) != pricing {
+                        continue;
+                    }
+                    return None;
+                };
                 if best.is_none_or(|(old_work, old_ns)| {
                     u128::from(nanos) * (old_work as u128) < u128::from(old_ns) * work as u128
                         || (u128::from(nanos) * old_work as u128
@@ -1470,5 +1502,49 @@ mod tests {
         );
         assert_eq!(scheduler.free_snapshot_count(), 16);
         assert_eq!(scheduler.stats().checkpoint_extra_work_ns, 0);
+    }
+
+    /// After a boot that has served only short prompts, the capacities above the prompt were
+    /// never dispatched (dispatch explores a larger unmeasured graph only when it adds work), and
+    /// the one below the pricing capacity need not be measured either: the prompt prices with the
+    /// measured pricing capacity, so its prompt-end and terminal captures are not skipped.
+    #[test]
+    fn short_prompts_price_without_unmeasured_capacities_they_never_dispatch() {
+        let mut scheduler = super::super::tests::scheduler(1, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        scheduler
+            .graph_durations(&super::super::tests::duration_graphs(1))
+            .unwrap();
+        measure(&mut scheduler, GraphKind::Prefill, 256, 200_000);
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 1_000);
+        let mut spec = super::super::tests::spec(200, 3);
+        spec.message_boundaries = vec![198];
+        let handle = scheduler.admit(spec).unwrap();
+        let (selected, unknown, _) =
+            scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        assert!(!unknown);
+        assert_eq!(selected.initial_prefill_ns, Some(200_000));
+        assert!(scheduler.allocate_terminal_capture(handle).unwrap().is_some());
+        assert_eq!(scheduler.stats().checkpoint_skip_unknown_cost, 0);
+    }
+
+    /// A long prompt prices its full chunks at the largest capacity once that one is measured,
+    /// whatever smaller capacities were never dispatched.
+    #[test]
+    fn long_prompts_price_at_the_measured_largest_capacity() {
+        let mut scheduler = super::super::tests::scheduler(1, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        scheduler
+            .graph_durations(&super::super::tests::duration_graphs(1))
+            .unwrap();
+        measure(&mut scheduler, GraphKind::Prefill, 512, 400_000);
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 1_000);
+        let mut spec = super::super::tests::spec(1024, 3);
+        spec.message_boundaries = vec![512];
+        let handle = scheduler.admit(spec).unwrap();
+        let (selected, unknown, _) =
+            scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        assert!(!unknown);
+        assert_eq!(selected.initial_prefill_ns, Some(800_000));
     }
 }
