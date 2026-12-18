@@ -342,21 +342,6 @@ fn prepare_inference_inner(
         (frontend.render_chat(&normalized, &options)?, String::new(), None)
     };
     let images = describe_images(&rendered.image_sources, processor, input_store)?;
-    let output = if raw.is_some() {
-        None
-    } else {
-        Some(crate::model::prepare_output_state(
-            config,
-            frontend,
-            &rendered,
-            &normalized,
-            &options,
-            structured,
-            compiler.delimiters(),
-        )?)
-    };
-    let prompt_closed_reasoning = output.as_ref().is_some_and(|(_, closed)| *closed);
-    let mut output = output.map(|(output, _)| output);
     let tool_syntax = config
         .contract
         .frontend
@@ -371,6 +356,48 @@ fn prepare_inference_inner(
                 _ => true,
             }
     };
+    let omit_undeclared_params = frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0;
+    let output = if raw.is_some() {
+        None
+    } else if request.tool_choice != ToolChoice::None && !request.tools.is_empty() {
+        let mut output_options = options.clone();
+        output_options.insert(
+            "tools".into(),
+            Value::Array(
+                request
+                    .tools
+                    .iter()
+                    .filter(|tool| selected_tool(tool))
+                    .map(|tool| {
+                        let mut loaded = tool.clone();
+                        loaded.defer_loading = false;
+                        super::inference::tool_template_value(&loaded, omit_undeclared_params)
+                    })
+                    .collect(),
+            ),
+        );
+        Some(crate::model::prepare_output_state(
+            config,
+            frontend,
+            &rendered,
+            &normalized,
+            &output_options,
+            structured,
+            compiler.delimiters(),
+        )?)
+    } else {
+        Some(crate::model::prepare_output_state(
+            config,
+            frontend,
+            &rendered,
+            &normalized,
+            &options,
+            structured,
+            compiler.delimiters(),
+        )?)
+    };
+    let prompt_closed_reasoning = output.as_ref().is_some_and(|(_, closed)| *closed);
+    let mut output = output.map(|(output, _)| output);
     let has_active_strict_tool = request.tool_choice != ToolChoice::None
         && request
             .tools
@@ -687,9 +714,10 @@ pub(super) fn template_inputs<'a>(
     // Encoders without their own tool-choice and response-format syntax receive
     // shared instruction messages.
     let shared_lowering = !frontend.prompt_encoder().renders_tool_choice();
+    let omit_undeclared_params = frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0;
     let (mut normalized, raw) = match &request.input {
         Input::Conversation(messages) => (
-            super::inference::template_messages(
+            super::inference::template_messages_with_tool_options(
                 messages,
                 if shared_lowering {
                     request.tool_choice.clone()
@@ -698,12 +726,13 @@ pub(super) fn template_inputs<'a>(
                 },
                 &request.checkpoint_hints,
                 !frontend.prompt_encoder().renders_tool_errors(),
+                omit_undeclared_params,
             )?,
             None,
         ),
         Input::Raw(prompts) => (vec![], Some(&prompts[index / request.choices])),
     };
-    let native_deferred_tools = frontend.prompt_encoder() == crate::frontend::PromptEncoder::DeepseekV41;
+    let native_deferred_tools = frontend.prompt_encoder().renders_deferred_tools();
     if !native_deferred_tools {
         for message in normalized.iter_mut() {
             let Some(added_tools) = message.get("_added_tools").and_then(Value::as_array) else {
@@ -786,8 +815,7 @@ pub(super) fn template_inputs<'a>(
     if request.tool_choice == ToolChoice::None {
         options.insert("tools".into(), Value::Array(vec![]));
     } else if !request.tools.is_empty() {
-        let omit_undeclared_params =
-            frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0;
+        let force_loaded = matches!(request.tool_choice, ToolChoice::Named(_));
         let emitted_tools = request
             .tools
             .iter()
@@ -796,12 +824,12 @@ pub(super) fn template_inputs<'a>(
                 _ => native_deferred_tools || !tool.defer_loading,
             })
             .map(|tool| {
-                if native_deferred_tools || !tool.defer_loading {
-                    tool_template_value(tool, omit_undeclared_params)
-                } else {
+                if tool.defer_loading && (force_loaded || !native_deferred_tools) {
                     let mut loaded = tool.clone();
                     loaded.defer_loading = false;
                     tool_template_value(&loaded, omit_undeclared_params)
+                } else {
+                    tool_template_value(tool, omit_undeclared_params)
                 }
             })
             .collect::<Vec<_>>();
